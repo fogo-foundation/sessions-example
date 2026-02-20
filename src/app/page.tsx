@@ -3,7 +3,7 @@
 import { AnchorProvider, BN, Wallet } from "@coral-xyz/anchor";
 import { ExampleProgram } from "@fogo/sessions-idls";
 import { TransactionResult, useSession, type EstablishedSessionState, isEstablished, useConnection } from "@fogo/sessions-sdk-react";
-import { getAssociatedTokenAddressSync, NATIVE_MINT, getMint } from "@solana/spl-token";
+import { getAssociatedTokenAddressSync, NATIVE_MINT, getMint, getMinimumBalanceForRentExemptAccount } from "@solana/spl-token";
 import { PublicKey } from "@solana/web3.js";
 import { useCallback, useState } from "react";
 
@@ -39,24 +39,29 @@ const useTrade = (
       throw new AlreadyInProgressError();
     }
     setState(State.Running());
-    getMint(connection, mint)
-      .then(({ decimals }) => (
-        new ExampleProgram(
-          new AnchorProvider(connection, {} as Wallet, {}),
-        ).methods
-          .exampleTransfer(new BN(amount * Math.pow(10, decimals)))
-          .accountsPartial({
-            signerOrSession: sessionState.sessionPublicKey,
-            sink: getAssociatedTokenAddressSync(mint, sessionState.payer),
-            userTokenAccount: getAssociatedTokenAddressSync(
+    Promise.all([getMint(connection, mint), getMinimumBalanceForRentExemptAccount(connection)])
+      .then(async ([{ decimals }, lamports]) => {
+        const amountInLamports = amount * Math.pow(10, decimals);
+        return [
+          ...sessionState.getSessionWrapInstructions(BigInt(lamports + amountInLamports)),
+          await new ExampleProgram(
+            new AnchorProvider(connection, {} as Wallet, {}),
+          ).methods
+            .exampleTransfer(new BN(amountInLamports))
+            .accountsPartial({
+              signerOrSession: sessionState.sessionPublicKey,
+              sink: getAssociatedTokenAddressSync(mint, sessionState.payer),
+              userTokenAccount: getAssociatedTokenAddressSync(
+                mint,
+                sessionState.walletPublicKey,
+              ),
               mint,
-              sessionState.walletPublicKey,
-            ),
-            mint,
-          })
-          .instruction()
-      ))
-      .then((instruction) => sessionState.sendTransaction([instruction]))
+            })
+            .instruction(),
+          ...sessionState.getSessionUnwrapInstructions(),
+        ]
+      })
+      .then((instructions) => sessionState.sendTransaction(instructions))
       .then((result) => setState(State.Complete(result)))
       .catch((error: unknown) => {
         // eslint-disable-next-line no-console
